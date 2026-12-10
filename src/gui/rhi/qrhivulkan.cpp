@@ -2880,6 +2880,8 @@ QRhi::FrameOpResult QRhiVulkan::beginFrame(QRhiSwapChain *swapChain, QRhi::Begin
     ensureCommandPoolForNewFrame();
 
     // start recording to this frame's command buffer
+    if (!frame.cmdBuf)
+        frame.cmdBufPool = cmdPool[currentFrameSlot];
     QRhi::FrameOpResult cbres = startPrimaryCommandBuffer(&frame.cmdBuf);
     if (cbres != QRhi::FrameOpSuccess)
         return cbres;
@@ -3168,36 +3170,38 @@ QRhi::FrameOpResult QRhiVulkan::waitCommandCompletion(int frameSlot)
         QVkSwapChain::FrameResources &frame(sc->frameRes[frameResIndex]);
         if (frame.cmdFenceWaitable) {
             VkResult err = df->vkWaitForFences(dev, 1, &frame.cmdFence, VK_TRUE, UINT64_MAX);
+            if (err == VK_SUCCESS)
+                err = df->vkResetFences(dev, 1, &frame.cmdFence);
 
             if (err != VK_SUCCESS) {
                 if (err == VK_ERROR_DEVICE_LOST) {
-                    qWarning("Device loss detected in vkWaitForFences()");
+                    qWarning("Device loss detected during frame completion");
                     printExtraErrorInfo(err);
                     deviceLost = true;
                     return QRhi::FrameOpDeviceLost;
                 }
-                qWarning("Failed to wait for fence: %d", err);
+                qWarning("Frame fence failed: %d", err);
                 return QRhi::FrameOpError;
             }
 
-            df->vkResetFences(dev, 1, &frame.cmdFence);
             frame.cmdFenceWaitable = false;
         }
     }
 
     if (ofr.cmdFenceWaitable[frameSlot]) {
         VkResult err = df->vkWaitForFences(dev, 1, &ofr.cmdFence[frameSlot], VK_TRUE, UINT64_MAX);
+        if (err == VK_SUCCESS)
+            err = df->vkResetFences(dev, 1, &ofr.cmdFence[frameSlot]);
         if (err != VK_SUCCESS) {
             if (err == VK_ERROR_DEVICE_LOST) {
-                qWarning("Device loss detected in vkWaitForFences()");
+                qWarning("Device loss detected during frame completion");
                 printExtraErrorInfo(err);
                 deviceLost = true;
                 return QRhi::FrameOpDeviceLost;
             }
-            qWarning("Failed to wait for offscreen fence: %d", err);
+            qWarning("Offscreen frame fence failed: %d", err);
             return QRhi::FrameOpError;
         }
-        df->vkResetFences(dev, 1, &ofr.cmdFence[frameSlot]);
         ofr.cmdFenceWaitable[frameSlot] = false;
     }
 
@@ -3296,8 +3300,19 @@ QRhi::FrameOpResult QRhiVulkan::endOffscreenFrame(QRhi::EndFrameFlags flags)
 
     // Synchronously wait only when readbacks were scheduled.
     if (readbacksPending) {
-        df->vkWaitForFences(dev, 1, &ofr.cmdFence[currentFrameSlot], VK_TRUE, UINT64_MAX);
-        df->vkResetFences(dev, 1, &ofr.cmdFence[currentFrameSlot]);
+        const VkFence fence = ofr.cmdFence[currentFrameSlot];
+        VkResult err = df->vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (err == VK_SUCCESS)
+            err = df->vkResetFences(dev, 1, &fence);
+        if (err != VK_SUCCESS) {
+            qWarning("Offscreen frame fence failed: %d", err);
+            if (err == VK_ERROR_DEVICE_LOST) {
+                deviceLost = true;
+                printExtraErrorInfo(err);
+                return QRhi::FrameOpDeviceLost;
+            }
+            return QRhi::FrameOpError;
+        }
         ofr.cmdFenceWaitable[currentFrameSlot] = false;
 
         // Here we know that executing the host-side reads for this (or any
@@ -3314,7 +3329,18 @@ QRhi::FrameOpResult QRhiVulkan::finish()
 {
     QVkSwapChain *swapChainD = nullptr;
     QVkSwapChain::FrameResources *swapChainFrameRes = nullptr;
+    VkCommandBuffer continuation = VK_NULL_HANDLE;
+    const VkCommandPool pool = cmdPool[currentFrameSlot];
+    const auto freeContinuation = qScopeGuard([&] {
+        if (continuation)
+            df->vkFreeCommandBuffers(dev, pool, 1, &continuation);
+    });
     if (inFrame) {
+        // Reserve a recording buffer before submitting. A failed queue wait
+        // leaves the submitted buffer and its pool unavailable for reset.
+        const QRhi::FrameOpResult result = startPrimaryCommandBuffer(&continuation);
+        if (result != QRhi::FrameOpSuccess)
+            return result;
         // There is either a swapchain or an offscreen frame on-going.
         // End command recording and submit what we have.
         VkCommandBuffer cb;
@@ -3344,18 +3370,38 @@ QRhi::FrameOpResult QRhiVulkan::finish()
             swapChainFrameRes->imageSemWaitable = false;
     }
 
-    df->vkQueueWaitIdle(gfxQueue);
+    const VkResult err = df->vkQueueWaitIdle(gfxQueue);
+    if (err != VK_SUCCESS) {
+        qWarning("Failed to wait for the graphics queue: %d", err);
+        if (err == VK_ERROR_DEVICE_LOST) {
+            deviceLost = true;
+            printExtraErrorInfo(err);
+            return QRhi::FrameOpDeviceLost;
+        }
+        if (inFrame) {
+            QVkCommandBuffer *cb = ofr.active ? ofr.cbWrapper[currentFrameSlot] : &swapChainD->cbWrapper;
+            DeferredReleaseEntry e;
+            e.type = DeferredReleaseEntry::PrimaryCommandBuffer;
+            e.lastActiveFrameSlot = currentFrameSlot;
+            e.primaryCommandBuffer = { swapChainFrameRes ? swapChainFrameRes->cmdBufPool : pool, cb->cb };
+            releaseQueue.append(e);
+            cb->cb = std::exchange(continuation, nullptr);
+            if (swapChainFrameRes) {
+                swapChainFrameRes->cmdBuf = cb->cb;
+                swapChainFrameRes->cmdBufPool = pool;
+            }
+        }
+        return QRhi::FrameOpError;
+    }
 
     if (inFrame) {
         // The current frame slot's command pool needs to be reset.
         ensureCommandPoolForNewFrame();
         // Allocate and begin recording on a new command buffer.
-        if (ofr.active) {
-            startPrimaryCommandBuffer(&ofr.cbWrapper[currentFrameSlot]->cb);
-        } else {
-            startPrimaryCommandBuffer(&swapChainFrameRes->cmdBuf);
-            swapChainD->cbWrapper.cb = swapChainFrameRes->cmdBuf;
-        }
+        QVkCommandBuffer *cb = ofr.active ? ofr.cbWrapper[currentFrameSlot] : &swapChainD->cbWrapper;
+        const QRhi::FrameOpResult result = startPrimaryCommandBuffer(&cb->cb);
+        if (result != QRhi::FrameOpSuccess)
+            return result;
     }
 
     executeDeferredReleases(true);
@@ -5298,6 +5344,9 @@ void QRhiVulkan::executeDeferredReleases(bool forced)
                 break;
             case QRhiVulkan::DeferredReleaseEntry::StagingBuffer:
                 vmaDestroyBuffer(toVmaAllocator(allocator), e.stagingBuffer.stagingBuffer, toVmaAllocation(e.stagingBuffer.stagingAllocation));
+                break;
+            case QRhiVulkan::DeferredReleaseEntry::PrimaryCommandBuffer:
+                df->vkFreeCommandBuffers(dev, e.primaryCommandBuffer.pool, 1, &e.primaryCommandBuffer.cb);
                 break;
             case QRhiVulkan::DeferredReleaseEntry::SecondaryCommandBuffer:
                 freeSecondaryCbs[e.lastActiveFrameSlot].append(e.secondaryCommandBuffer.cb);

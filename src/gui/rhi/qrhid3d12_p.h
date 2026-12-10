@@ -1440,7 +1440,7 @@ public:
     bool createPipelineLibrary(const QByteArray &blob);
     void destroyPipelineLibrary();
 
-    void waitGpu();
+    QRhi::FrameOpResult waitGpu();
     DXGI_SAMPLE_DESC effectiveSampleDesc(int sampleCount, DXGI_FORMAT format) const;
     bool ensureDirectCompositionDevice();
     bool startCommandListForCurrentFrameSlot(D3D12GraphicsCommandList **cmdList);
@@ -1503,6 +1503,7 @@ public:
     QD3D12ShaderBytecodeCache shaderBytecodeCache { "Shader bytecode cache" };
     QVarLengthArray<QD3D12Readback, 4> activeReadbacks;
     bool offscreenActive = false;
+    bool offscreenWaitPending = false;
     QD3D12CommandBuffer *offscreenCb[QD3D12_FRAMES_IN_FLIGHT] = {};
     UINT shadingRateImageTileSize = 0;
     ID3D12CommandSignature *drawCommandSignature = nullptr;

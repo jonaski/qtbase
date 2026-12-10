@@ -2347,6 +2347,12 @@ QRhi::FrameOpResult QRhiD3D12::beginFrame(QRhiSwapChain *swapChain, QRhi::BeginF
     if (deviceLost)
         return QRhi::FrameOpDeviceLost;
 
+    if (offscreenWaitPending) {
+        const QRhi::FrameOpResult result = waitGpu();
+        if (result != QRhi::FrameOpSuccess)
+            return result;
+    }
+
     QD3D12SwapChain *swapChainD = QRHI_RES(QD3D12SwapChain, swapChain);
     currentSwapChain = swapChainD;
     currentFrameSlot = swapChainD->currentFrameSlot;
@@ -2536,6 +2542,12 @@ QRhi::FrameOpResult QRhiD3D12::beginOffscreenFrame(QRhiCommandBuffer **cb, QRhi:
 {
     Q_UNUSED(flags);
 
+    if (offscreenWaitPending) {
+        const QRhi::FrameOpResult result = waitGpu();
+        if (result != QRhi::FrameOpSuccess)
+            return result;
+    }
+
     // Switch to the next slot manually. Swapchains do not know about this
     // which is good. So for example an onscreen, onscreen, offscreen,
     // onscreen, onscreen, onscreen sequence of frames leads to 0, 1, 0, 0, 1,
@@ -2615,8 +2627,12 @@ QRhi::FrameOpResult QRhiD3D12::endOffscreenFrame(QRhi::EndFrameFlags flags)
 
     releaseQueue.activatePendingDeferredReleaseRequests(currentFrameSlot);
 
-    // wait for completion
-    waitGpu();
+    // Offscreen submissions have no swapchain slot fence. If the wait fails,
+    // the next frame must confirm completion before it can reuse a slot.
+    offscreenWaitPending = true;
+    const QRhi::FrameOpResult waitResult = waitGpu();
+    if (waitResult != QRhi::FrameOpSuccess)
+        return waitResult;
 
     // Here we know that executing the host-side reads for this (or any
     // previous) frame is safe since we waited for completion above.
@@ -2664,27 +2680,33 @@ QRhi::FrameOpResult QRhiD3D12::finish()
     }
 
     // full blocking wait for everything, frame slots do not matter now
-    waitGpu();
+    const QRhi::FrameOpResult waitResult = waitGpu();
+    if (waitResult == QRhi::FrameOpDeviceLost)
+        return waitResult;
 
     if (inFrame) {
-        HRESULT hr = cmdAllocators[currentFrameSlot]->Reset();
-        if (FAILED(hr)) {
-            qWarning("Failed to reset command allocator: %s",
-                    qPrintable(QSystemError::windowsComString(hr)));
-            return QRhi::FrameOpError;
+        // A submitted list can be reset immediately. Reusing allocator,
+        // descriptor or staging memory requires confirmed GPU completion.
+        if (waitResult == QRhi::FrameOpSuccess) {
+            HRESULT hr = cmdAllocators[currentFrameSlot]->Reset();
+            if (FAILED(hr)) {
+                qWarning("Failed to reset command allocator: %s",
+                         qPrintable(QSystemError::windowsComString(hr)));
+                return QRhi::FrameOpError;
+            }
+            shaderVisibleCbvSrvUavHeap.perFrameHeapSlice[currentFrameSlot].head = 0;
+            smallStagingAreas[currentFrameSlot].head = 0;
         }
 
         if (!startCommandListForCurrentFrameSlot(&cbD->cmdList))
             return QRhi::FrameOpError;
 
         cbD->resetState();
-
-        shaderVisibleCbvSrvUavHeap.perFrameHeapSlice[currentFrameSlot].head = 0;
-        smallStagingAreas[currentFrameSlot].head = 0;
-
         bindShaderVisibleHeaps(cbD);
     }
 
+    if (waitResult != QRhi::FrameOpSuccess)
+        return waitResult;
     releaseQueue.releaseAll();
     finishActiveReadbacks(true);
 
@@ -4463,13 +4485,31 @@ void QD3D12MemoryAllocator::getBudget(D3D12MA::Budget *localBudget, D3D12MA::Bud
     }
 }
 
-void QRhiD3D12::waitGpu()
+QRhi::FrameOpResult QRhiD3D12::waitGpu()
 {
+    if (deviceLost)
+        return QRhi::FrameOpDeviceLost;
+
     fullFenceCounter += 1u;
-    if (SUCCEEDED(cmdQueue->Signal(fullFence, fullFenceCounter))) {
-        if (SUCCEEDED(fullFence->SetEventOnCompletion(fullFenceCounter, fullFenceEvent)))
-            WaitForSingleObject(fullFenceEvent, INFINITE);
+    const bool waited = SUCCEEDED(cmdQueue->Signal(fullFence, fullFenceCounter))
+            && SUCCEEDED(fullFence->SetEventOnCompletion(fullFenceCounter, fullFenceEvent))
+            && WaitForSingleObject(fullFenceEvent, INFINITE) == WAIT_OBJECT_0;
+    // Device removal signals every fence to UINT64_MAX and wakes its waiters.
+    const UINT64 completed = fullFence->GetCompletedValue();
+    if (waited && completed != UINT64_MAX && completed >= fullFenceCounter) {
+        offscreenWaitPending = false;
+        return QRhi::FrameOpSuccess;
     }
+
+    const HRESULT reason = dev->GetDeviceRemovedReason();
+    if (completed == UINT64_MAX || FAILED(reason)) {
+        qWarning("Device loss detected while waiting for the GPU: %s",
+                 qPrintable(QSystemError::windowsComString(reason)));
+        deviceLost = true;
+        return QRhi::FrameOpDeviceLost;
+    }
+    qWarning("Failed to wait for the GPU fence");
+    return QRhi::FrameOpError;
 }
 
 DXGI_SAMPLE_DESC QRhiD3D12::effectiveSampleDesc(int sampleCount, DXGI_FORMAT format) const

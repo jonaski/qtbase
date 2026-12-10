@@ -751,6 +751,7 @@ struct QVkSwapChain : public QRhiSwapChain
         VkFence cmdFence = VK_NULL_HANDLE;
         bool cmdFenceWaitable = false;
         VkCommandBuffer cmdBuf = VK_NULL_HANDLE; // primary
+        VkCommandPool cmdBufPool = VK_NULL_HANDLE;
         int timestampQueryIndex = -1;
     } frameRes[QVK_FRAMES_IN_FLIGHT];
 
@@ -1169,6 +1170,7 @@ public:
             TextureRenderTarget,
             RenderPass,
             StagingBuffer,
+            PrimaryCommandBuffer,
             SecondaryCommandBuffer
         };
         Type type;
@@ -1219,6 +1221,10 @@ public:
                 VkBuffer stagingBuffer;
                 QVkAlloc stagingAllocation;
             } stagingBuffer;
+            struct {
+                VkCommandPool pool;
+                VkCommandBuffer cb;
+            } primaryCommandBuffer;
             struct {
                 VkCommandBuffer cb;
             } secondaryCommandBuffer;

@@ -11027,8 +11027,8 @@ void QRhiResourceUpdateBatch::uploadStaticBuffer(QRhiBuffer *buf, QByteArray dat
     reported as supported.
 
    \note The asynchronous readback is guaranteed to have completed when one of
-   the following conditions is met: \l{QRhi::finish()}{finish()} has been
-   called; or, at least \c N frames have been \l{QRhi::endFrame()}{submitted},
+   the following conditions is met: \l{QRhi::finish()}{finish()} has returned
+   QRhi::FrameOpSuccess; or, at least \c N frames have been \l{QRhi::endFrame()}{submitted},
    including the frame that issued the readback operation, and the
    \l{QRhi::beginFrame()}{recording of a new frame} has been started, where \c
    N is the \l{QRhi::resourceLimit()}{resource limit value} returned for
@@ -11344,8 +11344,8 @@ void QRhiResourceUpdateBatch::copyTexture(QRhiTexture *dst, QRhiTexture *src, co
    supported, see QRhi::ReadBackAnyTextureFormat.
 
    \note The asynchronous readback is guaranteed to have completed when one of
-   the following conditions is met: \l{QRhi::finish()}{finish()} has been
-   called; or, at least \c N frames have been \l{QRhi::endFrame()}{submitted},
+   the following conditions is met: \l{QRhi::finish()}{finish()} has returned
+   QRhi::FrameOpSuccess; or, at least \c N frames have been \l{QRhi::endFrame()}{submitted},
    including the frame that issued the readback operation, and the
    \l{QRhi::beginFrame()}{recording of a new frame} has been started, where \c
    N is the \l{QRhi::resourceLimit()}{resource limit value} returned for
@@ -13763,6 +13763,9 @@ QRhi::FrameOpResult QRhi::endOffscreenFrame(EndFrameFlags flags)
     resource releases. Can be called inside and outside of a frame, but not
     inside a pass. Inside a frame it implies submitting any work on the
     command buffer.
+
+    If the wait fails, a pending readback may still complete later. Its
+    QRhiReadbackResult must remain valid while the readback is pending.
 
     \note Avoid this function. One case where it may be needed is when the
     results of an enqueued readback in a swapchain-based frame are needed at a
